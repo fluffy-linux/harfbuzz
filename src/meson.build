@@ -519,7 +519,9 @@ endif
 if conf.get('HAVE_GRAPHITE2', 0) == 1
   hb_sources += hb_graphite2_sources
   hb_headers += hb_graphite2_headers
-  harfbuzz_deps += [graphite2_dep, graphite_dep]
+  # Opened when a font needs it, not linked.
+  harfbuzz_deps += [graphite2_dep.partial_dependency(compile_args: true, includes: true),
+                    graphite_dep.partial_dependency(compile_args: true, includes: true)]
 endif
 
 if conf.get('HAVE_WASM', 0) == 1

@@ -34,8 +34,10 @@
 
 #include "hb-graphite2.h"
 
+#include <dlfcn.h>
 #include <graphite2/Segment.h>
 
+#include "hb-machinery.hh"
 #include "hb-ot-layout.h"
 
 
@@ -54,6 +56,89 @@
 
 
 /*
+ * The library, opened for the first font with Graphite's tables: few have
+ * them, and without it such a font is shaped as OpenType.
+ */
+
+#define HB_GRAPHITE2_SONAME "libgraphite2.so.3"
+
+#define HB_GRAPHITE2_FUNCS(X) \
+  X (gr_face_destroy) \
+  X (gr_face_featureval_for_lang) \
+  X (gr_face_find_fref) \
+  X (gr_featureval_destroy) \
+  X (gr_fref_set_feature_value) \
+  X (gr_make_face_with_ops) \
+  X (gr_make_seg) \
+  X (gr_seg_advance_X) \
+  X (gr_seg_destroy) \
+  X (gr_seg_first_slot) \
+  X (gr_seg_n_slots) \
+  X (gr_slot_advance_Y) \
+  X (gr_slot_after) \
+  X (gr_slot_before) \
+  X (gr_slot_can_insert_before) \
+  X (gr_slot_gid) \
+  X (gr_slot_next_in_segment) \
+  X (gr_slot_origin_X) \
+  X (gr_slot_origin_Y)
+
+/* What the UAPI Group's ELF dlopen metadata asks for, for who packages this. */
+#define HB_GRAPHITE2_NOTE \
+  "[{\"feature\":\"graphite2\",\"description\":\"Fonts with Graphite tables\"," \
+  "\"priority\":\"suggested\",\"soname\":[\"" HB_GRAPHITE2_SONAME "\"]}]"
+
+__attribute__ ((used, aligned (4), section (".note.dlopen")))
+static const struct
+{
+  uint32_t namesz, descsz, type;
+  char name[4];
+  alignas (4) char desc[sizeof (HB_GRAPHITE2_NOTE)];
+} hb_graphite2_note = {4, sizeof (HB_GRAPHITE2_NOTE), 0x407c0c0a, "FDO", HB_GRAPHITE2_NOTE};
+
+struct hb_graphite2_funcs_t
+{
+  void *library;
+#define HB_GRAPHITE2_FUNC(name) decltype (&::name) name;
+  HB_GRAPHITE2_FUNCS (HB_GRAPHITE2_FUNC)
+#undef HB_GRAPHITE2_FUNC
+};
+
+static struct hb_graphite2_funcs_lazy_loader_t : hb_lazy_loader_t<hb_graphite2_funcs_t,
+								  hb_graphite2_funcs_lazy_loader_t>
+{
+  static hb_graphite2_funcs_t *create ()
+  {
+    hb_graphite2_funcs_t *funcs = (hb_graphite2_funcs_t *) hb_calloc (1, sizeof (hb_graphite2_funcs_t));
+    if (unlikely (!funcs))
+      return nullptr;
+
+    bool found = (funcs->library = dlopen (HB_GRAPHITE2_SONAME, RTLD_NOW | RTLD_LOCAL));
+#define HB_GRAPHITE2_FUNC(name) \
+    found = found && (funcs->name = (decltype (&::name)) dlsym (funcs->library, #name));
+    HB_GRAPHITE2_FUNCS (HB_GRAPHITE2_FUNC)
+#undef HB_GRAPHITE2_FUNC
+    if (!found)
+    {
+      destroy (funcs);
+      return nullptr;
+    }
+
+    /* Not closed at exit: a face may go after that. */
+    return funcs;
+  }
+  static void destroy (hb_graphite2_funcs_t *funcs)
+  {
+    if (funcs->library)
+      dlclose (funcs->library);
+    hb_free (funcs);
+  }
+  static const hb_graphite2_funcs_t *get_null ()
+  { return nullptr; }
+} static_graphite2_funcs;
+
+
+/*
  * shaper face data
  */
 
@@ -67,6 +152,7 @@ typedef struct hb_graphite2_tablelist_t
 struct hb_graphite2_face_data_t
 {
   hb_face_t *face;
+  const hb_graphite2_funcs_t *gr;
   gr_face   *grface;
   hb_atomic_t<hb_graphite2_tablelist_t *> tlist;
 };
@@ -119,13 +205,18 @@ _hb_graphite2_shaper_face_data_create (hb_face_t *face)
   if (!hb_blob_get_length (silf_blob))
     return nullptr;
 
+  const hb_graphite2_funcs_t *gr = static_graphite2_funcs.get ();
+  if (!gr)
+    return nullptr;
+
   hb_graphite2_face_data_t *data = (hb_graphite2_face_data_t *) hb_calloc (1, sizeof (hb_graphite2_face_data_t));
   if (unlikely (!data))
     return nullptr;
 
   data->face = face;
+  data->gr = gr;
   const gr_face_ops ops = {sizeof(gr_face_ops), &hb_graphite2_get_table, NULL};
-  data->grface = gr_make_face_with_ops (data, &ops, gr_face_preloadAll);
+  data->grface = gr->gr_make_face_with_ops (data, &ops, gr_face_preloadAll);
 
   if (unlikely (!data->grface)) {
     hb_free (data);
@@ -148,7 +239,7 @@ _hb_graphite2_shaper_face_data_destroy (hb_graphite2_face_data_t *data)
     hb_free (old);
   }
 
-  gr_face_destroy (data->grface);
+  data->gr->gr_face_destroy (data->grface);
 
   hb_free (data);
 }
@@ -230,18 +321,19 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
 		     unsigned int        num_features)
 {
   hb_face_t *face = font->face;
+  const hb_graphite2_funcs_t *gr = face->data.graphite2->gr;
   gr_face *grface = face->data.graphite2->grface;
 
   const char *lang = hb_language_to_string (hb_buffer_get_language (buffer));
   const char *lang_end = lang ? strchr (lang, '-') : nullptr;
   int lang_len = lang_end ? lang_end - lang : -1;
-  gr_feature_val *feats = gr_face_featureval_for_lang (grface, lang ? hb_tag_from_string (lang, lang_len) : 0);
+  gr_feature_val *feats = gr->gr_face_featureval_for_lang (grface, lang ? hb_tag_from_string (lang, lang_len) : 0);
 
   for (unsigned int i = 0; i < num_features; i++)
   {
-    const gr_feature_ref *fref = gr_face_find_fref (grface, features[i].tag);
+    const gr_feature_ref *fref = gr->gr_face_find_fref (grface, features[i].tag);
     if (fref)
-      gr_fref_set_feature_value (fref, features[i].value, feats);
+      gr->gr_fref_set_feature_value (fref, features[i].value, feats);
   }
 
   hb_direction_t direction = buffer->props.direction;
@@ -272,21 +364,21 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
   for (unsigned int i = 0; i < buffer->len; ++i)
     chars[i] = buffer->info[i].codepoint;
 
-  seg = gr_make_seg (nullptr, grface,
+  seg = gr->gr_make_seg (nullptr, grface,
 		     HB_TAG_NONE, // https://github.com/harfbuzz/harfbuzz/issues/3439#issuecomment-1442650148
 		     feats,
 		     gr_utf32, chars, buffer->len,
 		     2 | (direction == HB_DIRECTION_RTL ? 1 : 0));
 
   if (unlikely (!seg)) {
-    if (feats) gr_featureval_destroy (feats);
+    if (feats) gr->gr_featureval_destroy (feats);
     return false;
   }
 
-  unsigned int glyph_count = gr_seg_n_slots (seg);
+  unsigned int glyph_count = gr->gr_seg_n_slots (seg);
   if (unlikely (!glyph_count)) {
-    if (feats) gr_featureval_destroy (feats);
-    gr_seg_destroy (seg);
+    if (feats) gr->gr_featureval_destroy (feats);
+    gr->gr_seg_destroy (seg);
     buffer->len = 0;
     return true;
   }
@@ -298,8 +390,8 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
   {
     if (unlikely (!buffer->ensure (buffer->allocated * 2)))
     {
-      if (feats) gr_featureval_destroy (feats);
-      gr_seg_destroy (seg);
+      if (feats) gr->gr_featureval_destroy (feats);
+      gr->gr_seg_destroy (seg);
       return false;
     }
     scratch = buffer->get_scratch_buffer (&scratch_size);
@@ -330,16 +422,16 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
   unsigned int curradv = 0;
   if (HB_DIRECTION_IS_BACKWARD (direction))
   {
-    curradv = gr_slot_origin_X(gr_seg_first_slot(seg)) * xscale;
-    clusters[0].advance = gr_seg_advance_X(seg) * xscale - curradv;
+    curradv = gr->gr_slot_origin_X(gr->gr_seg_first_slot(seg)) * xscale;
+    clusters[0].advance = gr->gr_seg_advance_X(seg) * xscale - curradv;
   }
   else
     clusters[0].advance = 0;
-  for (is = gr_seg_first_slot (seg), ic = 0; is; is = gr_slot_next_in_segment (is), ic++)
+  for (is = gr->gr_seg_first_slot (seg), ic = 0; is; is = gr->gr_slot_next_in_segment (is), ic++)
   {
-    unsigned int before = gr_slot_before (is);
-    unsigned int after = gr_slot_after (is);
-    *pg = gr_slot_gid (is);
+    unsigned int before = gr->gr_slot_before (is);
+    unsigned int after = gr->gr_slot_after (is);
+    *pg = gr->gr_slot_gid (is);
     pg++;
     while (clusters[ci].base_char > before && ci)
     {
@@ -349,7 +441,7 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
       ci--;
     }
 
-    if (gr_slot_can_insert_before (is) && clusters[ci].num_chars && before >= clusters[ci].base_char + clusters[ci].num_chars)
+    if (gr->gr_slot_can_insert_before (is) && clusters[ci].num_chars && before >= clusters[ci].base_char + clusters[ci].num_chars)
     {
       hb_graphite2_cluster_t *c = clusters + ci + 1;
       c->base_char = clusters[ci].base_char + clusters[ci].num_chars;
@@ -359,12 +451,12 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
       c->num_glyphs = 0;
       if (HB_DIRECTION_IS_BACKWARD (direction))
       {
-	c->advance = curradv - gr_slot_origin_X(is) * xscale;
+	c->advance = curradv - gr->gr_slot_origin_X(is) * xscale;
 	curradv -= c->advance;
       }
       else
       {
-	auto origin_X = gr_slot_origin_X (is) * xscale;
+	auto origin_X = gr->gr_slot_origin_X (is) * xscale;
 	c->advance = 0;
 	clusters[ci].advance += origin_X - curradv;
 	curradv = origin_X;
@@ -380,7 +472,7 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
   if (HB_DIRECTION_IS_BACKWARD (direction))
     clusters[ci].advance += curradv;
   else
-    clusters[ci].advance += gr_seg_advance_X(seg) * xscale - curradv;
+    clusters[ci].advance += gr->gr_seg_advance_X(seg) * xscale - curradv;
   ci++;
 
   for (unsigned int i = 0; i < ci; ++i)
@@ -402,10 +494,10 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
   if (!HB_DIRECTION_IS_BACKWARD (direction))
   {
     curradvx = 0;
-    for (is = gr_seg_first_slot (seg); is; pPos++, ++info, is = gr_slot_next_in_segment (is))
+    for (is = gr->gr_seg_first_slot (seg); is; pPos++, ++info, is = gr->gr_slot_next_in_segment (is))
     {
-      pPos->x_offset = gr_slot_origin_X (is) * xscale - curradvx;
-      pPos->y_offset = gr_slot_origin_Y (is) * yscale - curradvy;
+      pPos->x_offset = gr->gr_slot_origin_X (is) * xscale - curradvx;
+      pPos->y_offset = gr->gr_slot_origin_Y (is) * yscale - curradvy;
       if (info->cluster != currclus) {
 	pPos->x_advance = info->var1.i32;
 	curradvx += pPos->x_advance;
@@ -413,14 +505,14 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
       } else
 	pPos->x_advance = 0.;
 
-      pPos->y_advance = gr_slot_advance_Y (is, grface, nullptr) * yscale;
+      pPos->y_advance = gr->gr_slot_advance_Y (is, grface, nullptr) * yscale;
       curradvy += pPos->y_advance;
     }
   }
   else
   {
-    curradvx = gr_seg_advance_X(seg) * xscale;
-    for (is = gr_seg_first_slot (seg); is; pPos++, info++, is = gr_slot_next_in_segment (is))
+    curradvx = gr->gr_seg_advance_X(seg) * xscale;
+    for (is = gr->gr_seg_first_slot (seg); is; pPos++, info++, is = gr->gr_slot_next_in_segment (is))
     {
       if (info->cluster != currclus)
       {
@@ -430,16 +522,16 @@ _hb_graphite2_shape (hb_shape_plan_t    *shape_plan HB_UNUSED,
       } else
 	pPos->x_advance = 0.;
 
-      pPos->y_advance = gr_slot_advance_Y (is, grface, nullptr) * yscale;
+      pPos->y_advance = gr->gr_slot_advance_Y (is, grface, nullptr) * yscale;
       curradvy -= pPos->y_advance;
-      pPos->x_offset = gr_slot_origin_X (is) * xscale - info->var1.i32 - curradvx + pPos->x_advance;
-      pPos->y_offset = gr_slot_origin_Y (is) * yscale - curradvy;
+      pPos->x_offset = gr->gr_slot_origin_X (is) * xscale - info->var1.i32 - curradvx + pPos->x_advance;
+      pPos->y_offset = gr->gr_slot_origin_Y (is) * yscale - curradvy;
     }
     hb_buffer_reverse_clusters (buffer);
   }
 
-  if (feats) gr_featureval_destroy (feats);
-  gr_seg_destroy (seg);
+  if (feats) gr->gr_featureval_destroy (feats);
+  gr->gr_seg_destroy (seg);
 
   buffer->clear_glyph_flags ();
   buffer->unsafe_to_break ();
