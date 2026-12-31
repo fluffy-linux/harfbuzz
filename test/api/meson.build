@@ -112,6 +112,7 @@ foreach source : tests
 
   deps = [libharfbuzz_dep,
           libharfbuzz_cairo_dep,
+          libharfbuzz_glib_dep,
           libharfbuzz_icu_dep]
   suite = ['api']
   if test_name.contains('-subset') or test_name.contains('-instance') or test_name.contains('-depend')
@@ -148,7 +149,7 @@ if get_option('harfrust').enabled()
   test('test-shape-harfrust',
     executable('test-shape-harfrust', 'test-shape.c',
       include_directories: [incconfig],
-      dependencies: [libharfbuzz_dep, libharfbuzz_cairo_dep, libharfbuzz_icu_dep],
+      dependencies: [libharfbuzz_glib_dep, libharfbuzz_dep, libharfbuzz_cairo_dep, libharfbuzz_icu_dep],
       install: false,
     ),
     protocol: 'tap',
@@ -160,7 +161,7 @@ if not get_option('raster').disabled()
   test('test-raster',
     executable('test-raster', 'test-raster.cc',
       include_directories: [incconfig],
-      dependencies: [libharfbuzz_raster_dep],
+      dependencies: [libharfbuzz_glib_dep, libharfbuzz_raster_dep],
       install: false,
     ),
     protocol: 'tap',
@@ -172,7 +173,7 @@ if not get_option('gpu').disabled()
   test('test-gpu',
     executable('test-gpu', 'test-gpu.cc',
       include_directories: [incconfig],
-      dependencies: [libharfbuzz_gpu_dep],
+      dependencies: [libharfbuzz_glib_dep, libharfbuzz_gpu_dep],
       install: false,
     ),
     protocol: 'tap',

@@ -505,16 +505,10 @@ if conf.get('HAVE_FREETYPE', 0) == 1
   harfbuzz_deps += [freetype_dep]
 endif
 
-if conf.get('HAVE_GLIB', 0) == 1
-  hb_sources += hb_glib_sources
-  hb_headers += hb_glib_headers
-  harfbuzz_deps += [glib_dep]
-endif
-
 # We set those here to not include the sources below that are of no use to
 # GObject Introspection
-gir_sources = hb_sources + hb_gobject_sources
-gir_headers = hb_headers + hb_gobject_headers
+gir_sources = hb_sources + hb_glib_sources + hb_gobject_sources
+gir_headers = hb_headers + hb_glib_headers + hb_gobject_headers
 
 if conf.get('HAVE_GDI', 0) == 1
   hb_sources += hb_gdi_sources
@@ -659,6 +653,7 @@ if get_option('fuzzer_ldflags') != ''
   hb_sources += hb_failing_alloc_sources
   hb_subset_sources += hb_failing_alloc_sources
   hb_icu_sources += hb_failing_alloc_sources
+  hb_glib_sources += hb_failing_alloc_sources
   hb_gobject_sources += hb_failing_alloc_sources
 endif
 
@@ -1040,6 +1035,42 @@ if not get_option('subset').disabled()
   )
 endif
 
+libharfbuzz_glib_dep = null_dep
+if conf.get('HAVE_GLIB', 0) == 1
+  harfbuzz_glib_def = custom_target('harfbuzz-glib.def',
+    command: gen_def_cmd,
+    input: [hb_glib_headers],
+    output: 'harfbuzz-glib.def')
+  defs_list += [harfbuzz_glib_def]
+
+  libharfbuzz_glib = library('harfbuzz-glib', [hb_glib_sources, hb_glib_headers],
+    include_directories: incconfig,
+    dependencies: glib_dep,
+    link_with: [libharfbuzz],
+    cpp_args: cpp_args + extra_hb_cpp_args,
+    soversion: hb_so_version,
+    version: version,
+    install: true,
+    darwin_versions: darwin_versions,
+    link_language: chosen_linker,
+  )
+
+  libharfbuzz_glib_dep = declare_dependency(
+    link_with: libharfbuzz_glib,
+    include_directories: incsrc,
+    dependencies: glib_dep)
+  meson.override_dependency('harfbuzz-glib', libharfbuzz_glib_dep)
+
+  pkgmod.generate(libharfbuzz_glib,
+    description: 'HarfBuzz text shaping library GLib integration',
+    requires: ['harfbuzz = @0@'.format(meson.project_version()), 'glib-2.0'],
+    subdirs: [meson.project_name()],
+    version: meson.project_version(),
+  )
+
+  install_headers(hb_glib_headers, subdir: meson.project_name())
+endif
+
 libharfbuzz_icu_dep = null_dep
 if have_icu and not have_icu_builtin
   harfbuzz_icu_def = custom_target('harfbuzz-icu.def',
@@ -1264,9 +1295,9 @@ if have_gobject
 
   if build_gir
     conf.set('HAVE_INTROSPECTION', 1)
-    hb_gen_files_gir = gnome.generate_gir([libharfbuzz_gobject, libharfbuzz],
+    hb_gen_files_gir = gnome.generate_gir([libharfbuzz_gobject, libharfbuzz_glib, libharfbuzz],
       sources: [gir_headers, gir_sources, gobject_enums_h],
-      dependencies: libharfbuzz_dep,
+      dependencies: [libharfbuzz_glib_dep, libharfbuzz_dep],
       namespace: 'HarfBuzz',
       nsversion: '0.0',
       identifier_prefix: 'hb_',

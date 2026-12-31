@@ -4,6 +4,7 @@ CHECK_LIBSTDCXX_LIBS = [
     "harfbuzz-subset",
     "harfbuzz-raster",
     "harfbuzz-vector",
+    "harfbuzz-glib",
     "harfbuzz-gobject",
     "harfbuzz-cairo",
 ]
